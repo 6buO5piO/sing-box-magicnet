@@ -152,6 +152,15 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 		dialer.Control = control.Append(dialer.Control, control.ProtectPath(options.ProtectPath))
 		listenConfig.Control = control.Append(listenConfig.Control, control.ProtectPath(options.ProtectPath))
 	}
+	// nb4a: per-protocol Android network binding (TCP -> e.g. MMS APN,
+	// UDP -> default network), resolved at dial time through
+	// dialer.AndroidNetworkHandleResolver. The control is a no-op until the
+	// embedding glue registers that resolver.
+	if options.AndroidNetworkTCP != "" || options.AndroidNetworkUDP != "" {
+		bindFunc := androidNetworkControl(options.AndroidNetworkTCP, options.AndroidNetworkUDP)
+		dialer.Control = control.Append(dialer.Control, bindFunc)
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
+	}
 	if options.BindAddressNoPort {
 		if !C.IsLinux {
 			return nil, E.New("`bind_address_no_port` is only supported on Linux")
@@ -273,27 +282,48 @@ func setMarkWrapper(networkManager adapter.NetworkManager, mark uint32, isDefaul
 	}
 }
 
+// androidNetworkOverrideFromContext returns the per-protocol Android network
+// (APN) names carried by route rules in the connection metadata, if the
+// metadata is attached to the dial context. Rule-level values override the
+// outbound-level android_network_tcp/udp options.
+func androidNetworkOverrideFromContext(ctx context.Context) (tcpName, udpName string) {
+	inboundContext := adapter.ContextFrom(ctx)
+	if inboundContext == nil {
+		return "", ""
+	}
+	return inboundContext.AndroidNetworkTCP, inboundContext.AndroidNetworkUDP
+}
+
 func (d *DefaultDialer) DialContext(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
 	if !address.IsValid() {
 		return nil, E.New("invalid address")
 	} else if address.IsDomain() {
 		return nil, E.New("domain not resolved")
 	}
+	overrideTCP, overrideUDP := androidNetworkOverrideFromContext(ctx)
 	if d.networkStrategy == nil {
 		conn, err := listener.ListenNetworkNamespace[net.Conn](ctx, d.netns, func() (net.Conn, error) {
 			switch N.NetworkName(network) {
 			case N.NetworkUDP:
-				if !address.IsIPv6() {
-					return d.udpDialer4.DialContext(ctx, network, address.String())
-				} else {
-					return d.udpDialer6.DialContext(ctx, network, address.String())
+				udpDialer := d.udpDialer4
+				if address.IsIPv6() {
+					udpDialer = d.udpDialer6
 				}
+				if overrideUDP != "" {
+					// nb4a: bind this dial to the APN selected by the route rule
+					udpDialer.Control = control.Append(udpDialer.Control, androidNetworkControl("", overrideUDP))
+				}
+				return udpDialer.DialContext(ctx, network, address.String())
 			}
-			if !address.IsIPv6() {
-				return DialSlowContext(&d.dialer4, ctx, d.netns, network, address)
-			} else {
-				return DialSlowContext(&d.dialer6, ctx, d.netns, network, address)
+			tcpDialer := d.dialer4
+			if address.IsIPv6() {
+				tcpDialer = d.dialer6
 			}
+			if overrideTCP != "" {
+				// nb4a: bind this dial to the APN selected by the route rule
+				tcpDialer.Dialer.Control = control.Append(tcpDialer.Dialer.Control, androidNetworkControl(overrideTCP, ""))
+			}
+			return DialSlowContext(&tcpDialer, ctx, d.netns, network, address)
 		})
 		return d.trackConn(ctx, address, conn, err)
 	} else {
@@ -318,10 +348,19 @@ func (d *DefaultDialer) DialParallelInterface(ctx context.Context, network strin
 		fallbackDelay = d.networkFallbackDelay
 	}
 	var dialer net.Dialer
+	overrideTCP, overrideUDP := androidNetworkOverrideFromContext(ctx)
 	if N.NetworkName(network) == N.NetworkTCP {
 		dialer = d.dialer4.Dialer
+		if overrideTCP != "" {
+			// nb4a: bind this dial to the APN selected by the route rule
+			dialer.Control = control.Append(dialer.Control, androidNetworkControl(overrideTCP, ""))
+		}
 	} else {
 		dialer = d.udpDialer4
+		if overrideUDP != "" {
+			// nb4a: bind this dial to the APN selected by the route rule
+			dialer.Control = control.Append(dialer.Control, androidNetworkControl("", overrideUDP))
+		}
 	}
 	fastFallback := time.Since(d.networkLastFallback.Load()) < C.TCPTimeout
 	var (
@@ -360,6 +399,10 @@ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 					}
 					return d.autoDetectBindFunc(network, address, conn)
 				})
+			}
+			if _, overrideUDP := androidNetworkOverrideFromContext(ctx); overrideUDP != "" {
+				// nb4a: bind this listener to the APN selected by the route rule
+				listenConfig.Control = control.Append(listenConfig.Control, androidNetworkControl("", overrideUDP))
 			}
 			if destination.IsIPv6() {
 				return listenConfig.ListenPacket(ctx, N.NetworkUDP, d.udpAddr6)
@@ -408,6 +451,10 @@ func (d *DefaultDialer) ListenSerialInterfacePacket(ctx context.Context, destina
 		network += "4"
 	}
 	listenConfig := d.udpListener
+	if _, overrideUDP := androidNetworkOverrideFromContext(ctx); overrideUDP != "" {
+		// nb4a: bind this listener to the APN selected by the route rule
+		listenConfig.Control = control.Append(listenConfig.Control, androidNetworkControl("", overrideUDP))
+	}
 	listenConfig.Control = control.Append(listenConfig.Control, d.serialInterfaceControl(*strategy, interfaceType, fallbackInterfaceType))
 	packetConn, err := listenConfig.ListenPacket(ctx, network, "")
 	if err != nil {

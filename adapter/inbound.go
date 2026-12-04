@@ -85,6 +85,11 @@ type InboundContext struct {
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
 
+	// nb4a: per-protocol Android network (APN) override set by route rules,
+	// consumed by the outbound dialer at dial time (common/dialer).
+	AndroidNetworkTCP string
+	AndroidNetworkUDP string
+
 	NetworkStrategy     *C.NetworkStrategy
 	NetworkType         []C.InterfaceType
 	FallbackNetworkType []C.InterfaceType

@@ -740,6 +740,14 @@ match:
 				metadata.TLSSpoof = routeOptions.TLSSpoof
 				metadata.TLSSpoofMethod = routeOptions.TLSSpoofMethod
 			}
+			// nb4a: per-connection Android network (APN) override from the
+			// matched rule, consumed by the outbound dialer at dial time.
+			if routeOptions.AndroidNetworkTCP != "" {
+				metadata.AndroidNetworkTCP = routeOptions.AndroidNetworkTCP
+			}
+			if routeOptions.AndroidNetworkUDP != "" {
+				metadata.AndroidNetworkUDP = routeOptions.AndroidNetworkUDP
+			}
 		}
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionSniff:

@@ -40,6 +40,8 @@ func newRuleActionRouteOptions(options option.RawRouteOptionsActionOptions) (Rul
 		TLSRecordFragment:         options.TLSRecordFragment,
 		TLSSpoof:                  spoof,
 		TLSSpoofMethod:            spoofMethod,
+		AndroidNetworkTCP:         options.AndroidNetworkTCP,
+		AndroidNetworkUDP:         options.AndroidNetworkUDP,
 	}, nil
 }
 
@@ -214,6 +216,11 @@ type RuleActionRouteOptions struct {
 	TLSRecordFragment         bool
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
+
+	// nb4a: per-protocol Android network (APN) override, see
+	// option.RawRouteOptionsActionOptions.
+	AndroidNetworkTCP string
+	AndroidNetworkUDP string
 }
 
 func (r *RuleActionRouteOptions) Type() string {
@@ -265,6 +272,12 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 	if r.TLSSpoof != "" {
 		descriptions = append(descriptions, F.ToString("tls-spoof=", r.TLSSpoof))
 		descriptions = append(descriptions, F.ToString("tls-spoof-method=", r.TLSSpoofMethod.String()))
+	}
+	if r.AndroidNetworkTCP != "" {
+		descriptions = append(descriptions, F.ToString("android-network-tcp=", r.AndroidNetworkTCP))
+	}
+	if r.AndroidNetworkUDP != "" {
+		descriptions = append(descriptions, F.ToString("android-network-udp=", r.AndroidNetworkUDP))
 	}
 	return descriptions
 }

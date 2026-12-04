@@ -178,6 +178,14 @@ type RawRouteOptionsActionOptions struct {
 	TLSRecordFragment        bool               `json:"tls_record_fragment,omitempty"`
 	TLSSpoof                 string             `json:"tls_spoof,omitempty"`
 	TLSSpoofMethod           string             `json:"tls_spoof_method,omitempty" enum:"wrong-sequence,wrong-checksum,wrong-ack,wrong-md5,wrong-timestamp"`
+
+	// nb4a: bind sockets of connections matched by this rule to an Android
+	// network (APN) per protocol, overriding the outbound-level options. The
+	// value is a logical network name resolved at dial time by the platform
+	// interface, e.g. "mms", "supl", "cbs", "dun", "default" or a raw APN
+	// name (matched against the cellular APN list). Empty = inherit.
+	AndroidNetworkTCP string `json:"android_network_tcp,omitempty"`
+	AndroidNetworkUDP string `json:"android_network_udp,omitempty"`
 }
 
 type RouteOptionsActionOptions RawRouteOptionsActionOptions

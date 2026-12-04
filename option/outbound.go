@@ -107,6 +107,13 @@ type AbstractDialerOptions struct {
 	FallbackNetworkType        badoption.Listable[InterfaceType] `json:"fallback_network_type,omitempty"`
 	FallbackDelay              badoption.Duration                `json:"fallback_delay,omitempty"`
 
+	// nb4a: bind sockets of this outbound to an Android network (APN) by
+	// protocol. The value is a logical network name resolved at dial time by
+	// the platform interface, e.g. "mms" (NET_CAPABILITY_MMS network) or
+	// "default" (current underlying default network). Empty = no binding.
+	AndroidNetworkTCP string `json:"android_network_tcp,omitempty"`
+	AndroidNetworkUDP string `json:"android_network_udp,omitempty"`
+
 	// Deprecated: migrated to domain resolver
 	DomainStrategy DomainStrategy `json:"domain_strategy,omitempty" schema:"omit"`
 }
