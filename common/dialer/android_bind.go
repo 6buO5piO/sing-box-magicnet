@@ -36,6 +36,24 @@ static int bind_socket_to_network(uint64_t networkHandle, int socketFd) {
 	}
 	return sym(networkHandle, socketFd);
 }
+
+typedef int (*setNetworkForSocket_t)(unsigned int netId, int socketFd);
+
+static void *find_setNetworkForSocket(void) {
+	void *sym = dlsym(RTLD_DEFAULT, "setNetworkForSocket");
+	if (sym != NULL) {
+		return sym;
+	}
+	void *lib = dlopen("libnetd_client.so", RTLD_NOW);
+	if (lib == NULL) {
+		return NULL;
+	}
+	return dlsym(lib, "setNetworkForSocket");
+}
+
+static int call_setNetworkForSocket(void *sym, unsigned int netId, int socketFd) {
+	return ((setNetworkForSocket_t) sym)(netId, socketFd);
+}
 */
 import "C"
 
@@ -54,6 +72,13 @@ import (
 // libcore and called at dial time, so network changes are always picked up
 // immediately.
 var AndroidNetworkHandleResolver func(name string) (int64, error)
+
+// AndroidNetworkNetIdResolver resolves a logical Android network name into a
+// raw netId. It is intended for root daemons that run outside the app
+// sandbox: such processes can reach libnetd_client through the system linker
+// namespace and bind by netId directly, without framework Network objects.
+// Optional; used only when AndroidNetworkHandleResolver is nil.
+var AndroidNetworkNetIdResolver func(name string) (int32, error)
 
 var bindOnce sync.Once
 var bindAvailable bool
@@ -79,6 +104,28 @@ func bindToAndroidNetwork(fd int, networkHandle int64) error {
 	return nil
 }
 
+// bindToAndroidNetworkByNetId attaches a socket fd to the Android network
+// with the given netId through the netd client. The netd client library is
+// reachable from the system linker namespace, so this path works for root
+// daemons even though it is unavailable inside the app sandbox.
+func bindToAndroidNetworkByNetId(fd int, netId int32) error {
+	bindOnce.Do(func() {
+		setNetworkForSocketSym = C.find_setNetworkForSocket()
+	})
+	if setNetworkForSocketSym == nil {
+		return errors.New("setNetworkForSocket is not available on this device")
+	}
+	ret := int(C.call_setNetworkForSocket(setNetworkForSocketSym, C.uint(netId), C.int(fd)))
+	if ret != 0 {
+		if ret < 0 {
+			// netd client returns negative errno
+			return E.Cause(syscall.Errno(-ret), "setNetworkForSocket")
+		}
+		return E.New("setNetworkForSocket failed: ", ret)
+	}
+	return nil
+}
+
 // androidNetworkControl returns a control function which binds each socket to
 // the Android network selected by protocol: TCP sockets to the network named
 // tcpName (e.g. the MMS APN), UDP sockets to udpName (e.g. the default
@@ -91,19 +138,35 @@ func androidNetworkControl(tcpName, udpName string) control.Func {
 		} else if strings.HasPrefix(network, "udp") {
 			bindName = udpName
 		}
-		if bindName == "" || AndroidNetworkHandleResolver == nil {
+		if bindName == "" {
 			return nil
 		}
-		handle, err := AndroidNetworkHandleResolver(bindName)
-		if err != nil {
-			return E.Cause(err, "resolve android network ", bindName)
+		if AndroidNetworkHandleResolver != nil {
+			handle, err := AndroidNetworkHandleResolver(bindName)
+			if err != nil {
+				return E.Cause(err, "resolve android network ", bindName)
+			}
+			if handle <= 0 {
+				// target network is not available right now, use default routing
+				return nil
+			}
+			return control.Raw(conn, func(fd uintptr) error {
+				return bindToAndroidNetwork(int(fd), handle)
+			})
 		}
-		if handle <= 0 {
-			// target network is not available right now, use default routing
-			return nil
+		if AndroidNetworkNetIdResolver != nil {
+			netId, err := AndroidNetworkNetIdResolver(bindName)
+			if err != nil {
+				return E.Cause(err, "resolve android network ", bindName)
+			}
+			if netId <= 0 {
+				// target network is not available right now, use default routing
+				return nil
+			}
+			return control.Raw(conn, func(fd uintptr) error {
+				return bindToAndroidNetworkByNetId(int(fd), netId)
+			})
 		}
-		return control.Raw(conn, func(fd uintptr) error {
-			return bindToAndroidNetwork(int(fd), handle)
-		})
+		return nil
 	}
 }
