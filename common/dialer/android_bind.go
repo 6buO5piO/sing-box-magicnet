@@ -51,8 +51,15 @@ static void *find_setNetworkForSocket(void) {
 	return dlsym(lib, "setNetworkForSocket");
 }
 
-static int call_setNetworkForSocket(void *sym, unsigned int netId, int socketFd) {
-	return ((setNetworkForSocket_t) sym)(netId, socketFd);
+static int call_setNetworkForSocket(unsigned int netId, int socketFd) {
+	static setNetworkForSocket_t sym = NULL;
+	if (sym == NULL) {
+		sym = find_setNetworkForSocket();
+	}
+	if (sym == NULL) {
+		return -ENOSYS;
+	}
+	return sym(netId, socketFd);
 }
 */
 import "C"
@@ -109,13 +116,7 @@ func bindToAndroidNetwork(fd int, networkHandle int64) error {
 // reachable from the system linker namespace, so this path works for root
 // daemons even though it is unavailable inside the app sandbox.
 func bindToAndroidNetworkByNetId(fd int, netId int32) error {
-	bindOnce.Do(func() {
-		setNetworkForSocketSym = C.find_setNetworkForSocket()
-	})
-	if setNetworkForSocketSym == nil {
-		return errors.New("setNetworkForSocket is not available on this device")
-	}
-	ret := int(C.call_setNetworkForSocket(setNetworkForSocketSym, C.uint(netId), C.int(fd)))
+	ret := int(C.call_setNetworkForSocket(C.uint(netId), C.int(fd)))
 	if ret != 0 {
 		if ret < 0 {
 			// netd client returns negative errno
