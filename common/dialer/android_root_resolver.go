@@ -34,7 +34,7 @@ import (
 // resolve (network absent, dumpsys blocked, format change) degrades to
 // "no binding" with a one-line stderr note instead of failing the dial.
 
-const rootResolverTTL = 20 * time.Second
+const rootResolverTTL = 5 * time.Second
 
 var (
 	rootResolveMu     sync.Mutex
