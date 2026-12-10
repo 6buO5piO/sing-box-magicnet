@@ -15,12 +15,20 @@ import (
 )
 
 // Root resolver: resolves logical Android network names (capability names
-// such as "mms", the pseudo name "default", or raw APN names) into netIds by
-// parsing `dumpsys connectivity` on the device.
+// such as "mms", the pseudo name "default", or APN names such as "ctnet")
+// into Android network handles / netIds by parsing `dumpsys connectivity` on
+// the device.
 //
 // This is designed for root daemons that run outside the app sandbox (e.g.
 // MagicNet): such processes cannot reach ConnectivityManager, but they can
-// execute dumpsys and bind by netId through the netd client.
+// execute dumpsys and bind through the netd client.
+//
+// dumpsys connectivity (Android 14-16) exposes everything needed per network:
+//
+//	Active default network: 103
+//	  NetworkAgentInfo{network{103}  handle{445787328525}  ni{MOBILE[NR]
+//	  CONNECTED extra: ctnet} ...  nc{[ Transports: CELLULAR Capabilities:
+//	  SUPL&IA&XCAP&INTERNET&... ]} ...
 //
 // The resolver is registered automatically on Android builds; failure to
 // resolve (network absent, dumpsys blocked, format change) degrades to
@@ -30,12 +38,14 @@ const rootResolverTTL = 20 * time.Second
 
 var (
 	rootResolveMu     sync.Mutex
-	rootResolveCache  = map[string]int32{}
+	rootResolveBlocks []apnNetBlock
+	rootDefaultNetId  int32
 	rootResolveExpiry time.Time
 	rootResolverNoted sync.Once
 )
 
 func init() {
+	AndroidNetworkHandleResolver = rootResolveHandle
 	AndroidNetworkNetIdResolver = rootResolveNetId
 }
 
@@ -71,46 +81,77 @@ func netidFromEnv(name string) (int32, bool) {
 }
 
 type apnNetBlock struct {
-	netId int32
-	caps  string
-	apn   string
+	netId  int32
+	handle int64
+	extra  string
+	caps   []string
 }
 
 var (
 	reNetId   = regexp.MustCompile(`network\{(\d+)\}`)
-	reDefault = regexp.MustCompile(`(?m)^\s*Current default network:\s*(\d+)`)
-	reApn     = regexp.MustCompile(`(?i)apn[=:][ \t]*"?([a-z0-9._-]+)"?`)
+	reHandle  = regexp.MustCompile(`handle\{(\d+)\}`)
+	reDefault = regexp.MustCompile(`(?m)^\s*(?:Active|Current) default network:\s*(\d+)`)
+	reExtra   = regexp.MustCompile(`extra:\s*([a-zA-Z0-9._-]+)`)
 	reCaps    = regexp.MustCompile(`(?i)Capabilities:\s*([^\r\n]*)`)
 )
 
-// parseDumpsysConnectivity extracts cellular network blocks from the dump:
-// netId, the capabilities line, and the APN name when the dump carries one.
-func parseDumpsysConnectivity(dump string) []apnNetBlock {
-	var blocks []apnNetBlock
+// parseDumpsysConnectivity extracts per-network blocks: netId, handle, the
+// `extra: <apn>` label from the NetworkInfo line, and the capability tokens.
+func parseDumpsysConnectivity(dump string) (blocks []apnNetBlock, defaultNetId int32) {
+	if m := reDefault.FindStringSubmatch(dump); m != nil {
+		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 && n <= 0x7FFFFFFF {
+			defaultNetId = int32(n)
+		}
+	}
 	parts := strings.Split(dump, "NetworkAgentInfo{")
 	for _, part := range parts[1:] {
 		// keep the block bounded: NAI dumps are large, the useful fields are near
 		if len(part) > 8000 {
 			part = part[:8000]
 		}
-		m := reNetId.FindStringSubmatch(part)
-		if m == nil {
+		blk := apnNetBlock{}
+		if m := reNetId.FindStringSubmatch(part); m != nil {
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 && n <= 0x7FFFFFFF {
+				blk.netId = int32(n)
+			}
+		}
+		if blk.netId <= 0 {
 			continue
 		}
-		netId64, err := strconv.ParseInt(m[1], 10, 64)
-		if err != nil || netId64 <= 0 || netId64 > 0x7FFFFFFF {
-			continue
+		if m := reHandle.FindStringSubmatch(part); m != nil {
+			if h, err := strconv.ParseInt(m[1], 10, 64); err == nil && h > 0 {
+				blk.handle = h
+			}
 		}
-		blk := apnNetBlock{netId: int32(netId64)}
+		if m := reExtra.FindStringSubmatch(part); m != nil {
+			blk.extra = strings.ToLower(m[1])
+		}
 		if c := reCaps.FindStringSubmatch(part); c != nil {
-			blk.caps = c[1]
-		}
-		if a := reApn.FindStringSubmatch(part); a != nil {
-			blk.apn = strings.ToLower(a[1])
+			for _, t := range strings.Split(strings.ToUpper(c[1]), "&") {
+				if t = strings.TrimSpace(t); t != "" {
+					blk.caps = append(blk.caps, t)
+				}
+			}
 		}
 		blocks = append(blocks, blk)
 	}
-	return blocks
+	return blocks, defaultNetId
+}
+
+func blockHasCapability(blk apnNetBlock, token string) bool {
+	if token == "" {
+		return false
+	}
+	hasCellular := false
+	for _, t := range blk.caps {
+		if t == "CELLULAR" {
+			hasCellular = true
+		}
+		if t == token {
+			return hasCellular
+		}
+	}
+	return false
 }
 
 // dumpsysConnectivity runs dumpsys connectivity with a timeout (root daemons
@@ -125,66 +166,72 @@ func dumpsysConnectivity() (string, error) {
 	return string(out), nil
 }
 
-func rootResolveNetId(name string) (int32, error) {
-	if name == "" {
-		return 0, nil
-	}
-	if n, ok := netidFromEnv(name); ok {
-		return n, nil
-	}
+// refreshRootBlocks re-parses the dump when the snapshot is stale.
+func refreshRootBlocks() ([]apnNetBlock, int32) {
 	rootResolveMu.Lock()
 	defer rootResolveMu.Unlock()
 	if time.Now().Before(rootResolveExpiry) {
-		if n, ok := rootResolveCache[name]; ok {
-			return n, nil
-		}
-		return 0, nil
+		return rootResolveBlocks, rootDefaultNetId
 	}
 	rootResolveExpiry = time.Now().Add(rootResolverTTL)
-	rootResolveCache = map[string]int32{}
-
+	rootResolveBlocks = nil
+	rootDefaultNetId = 0
 	dump, err := dumpsysConnectivity()
 	if err != nil {
 		noteResolverOnce("dumpsys connectivity failed: " + err.Error())
-		return 0, nil
+		return nil, 0
 	}
-	blocks := parseDumpsysConnectivity(dump)
+	rootResolveBlocks, rootDefaultNetId = parseDumpsysConnectivity(dump)
+	return rootResolveBlocks, rootDefaultNetId
+}
 
-	// "default" maps to the system default network, printed as
-	// "Current default network: <netId>" near the top of the dump.
-	if name == "default" {
-		if m := reDefault.FindStringSubmatch(dump); m != nil {
-			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 && n <= 0x7FFFFFFF {
-				rootResolveCache[name] = int32(n)
+func findRootBlock(name string) (apnNetBlock, bool) {
+	blocks, defaultNetId := refreshRootBlocks()
+	if name == "default" && defaultNetId > 0 {
+		for _, blk := range blocks {
+			if blk.netId == defaultNetId {
+				return blk, true
 			}
 		}
 	}
-
 	name = strings.ToLower(name)
 	token, isCapability := apnDumpToken[name]
 	for _, blk := range blocks {
-		caps := strings.ToUpper(blk.caps)
-		if blk.apn == name {
-			rootResolveCache[name] = blk.netId
-			noteResolverTable(blk.netId, name, "apn match")
-			break
+		if strings.EqualFold(blk.extra, name) {
+			return blk, true
 		}
-		if isCapability && strings.Contains(caps, token) && strings.Contains(caps, "CELLULAR") {
-			rootResolveCache[name] = blk.netId
-			noteResolverTable(blk.netId, name, "capability "+token)
-			break
+		if isCapability && blockHasCapability(blk, token) {
+			return blk, true
 		}
 	}
-	if n, ok := rootResolveCache[name]; ok {
-		return n, nil
+	return apnNetBlock{}, false
+}
+
+func rootResolveHandle(name string) (int64, error) {
+	if name == "" {
+		return 0, nil
+	}
+	if blk, ok := findRootBlock(name); ok && blk.handle > 0 {
+		noteResolverTable(blk.handle, name, fmt.Sprintf("netId %d", blk.netId))
+		return blk.handle, nil
 	}
 	noteResolverOnce("network " + name + " not found in dumpsys connectivity" +
 		" (PDN down, or the dump format needs a parser update)")
 	return 0, nil
 }
 
-func noteResolverTable(netId int32, name, how string) {
-	fmt.Fprintf(os.Stderr, "[android-apn] resolved %q -> netId %d (%s)\n", name, netId, how)
+func rootResolveNetId(name string) (int32, error) {
+	if name == "" {
+		return 0, nil
+	}
+	if blk, ok := findRootBlock(name); ok && blk.netId > 0 {
+		return blk.netId, nil
+	}
+	return 0, nil
+}
+
+func noteResolverTable(value int64, name, how string) {
+	fmt.Fprintf(os.Stderr, "[android-apn] resolved %q -> %d (%s)\n", name, value, how)
 }
 
 // noteResolverOnce prints a degradation note once per process so repeated

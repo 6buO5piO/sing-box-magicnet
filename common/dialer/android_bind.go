@@ -147,13 +147,16 @@ func androidNetworkControl(tcpName, udpName string) control.Func {
 			if err != nil {
 				return E.Cause(err, "resolve android network ", bindName)
 			}
-			if handle <= 0 {
+			if handle > 0 {
+				return control.Raw(conn, func(fd uintptr) error {
+					return bindToAndroidNetwork(int(fd), handle)
+				})
+			}
+			if AndroidNetworkNetIdResolver == nil {
 				// target network is not available right now, use default routing
 				return nil
 			}
-			return control.Raw(conn, func(fd uintptr) error {
-				return bindToAndroidNetwork(int(fd), handle)
-			})
+			// handle unavailable but a netId resolver exists: fall through
 		}
 		if AndroidNetworkNetIdResolver != nil {
 			netId, err := AndroidNetworkNetIdResolver(bindName)
