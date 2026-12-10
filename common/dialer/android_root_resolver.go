@@ -81,18 +81,20 @@ func netidFromEnv(name string) (int32, bool) {
 }
 
 type apnNetBlock struct {
-	netId  int32
-	handle int64
-	extra  string
-	caps   []string
+	netId      int32
+	handle     int64
+	extra      string
+	caps       []string
+	transports []string
 }
 
 var (
-	reNetId   = regexp.MustCompile(`network\{(\d+)\}`)
-	reHandle  = regexp.MustCompile(`handle\{(\d+)\}`)
-	reDefault = regexp.MustCompile(`(?m)^\s*(?:Active|Current) default network:\s*(\d+)`)
-	reExtra   = regexp.MustCompile(`extra:\s*([a-zA-Z0-9._-]+)`)
-	reCaps    = regexp.MustCompile(`(?i)Capabilities:\s*([^\r\n]*)`)
+	reNetId      = regexp.MustCompile(`network\{(\d+)\}`)
+	reHandle     = regexp.MustCompile(`handle\{(\d+)\}`)
+	reDefault    = regexp.MustCompile(`(?m)^\s*(?:Active|Current) default network:\s*(\d+)`)
+	reExtra      = regexp.MustCompile(`extra:\s*([a-zA-Z0-9._-]+)`)
+	reCaps       = regexp.MustCompile(`(?i)Capabilities:\s*([^\r\n]*)`)
+	reTransports = regexp.MustCompile(`(?i)Transports:\s*(.*?)\s+Capabilities:`)
 )
 
 // parseDumpsysConnectivity extracts per-network blocks: netId, handle, the
@@ -133,6 +135,16 @@ func parseDumpsysConnectivity(dump string) (blocks []apnNetBlock, defaultNetId i
 				}
 			}
 		}
+		if t := reTransports.FindStringSubmatch(part); t != nil {
+			// transports are |- or space separated ("Transports: CELLULAR")
+			for _, tt := range strings.Fields(strings.ToUpper(t[1])) {
+				for _, piece := range strings.Split(tt, "|") {
+					if piece = strings.TrimSpace(piece); piece != "" {
+						blk.transports = append(blk.transports, piece)
+					}
+				}
+			}
+		}
 		blocks = append(blocks, blk)
 	}
 	return blocks, defaultNetId
@@ -143,15 +155,18 @@ func blockHasCapability(blk apnNetBlock, token string) bool {
 		return false
 	}
 	hasCellular := false
-	for _, t := range blk.caps {
+	hasToken := false
+	for _, t := range blk.transports {
 		if t == "CELLULAR" {
 			hasCellular = true
 		}
+	}
+	for _, t := range blk.caps {
 		if t == token {
-			return hasCellular
+			hasToken = true
 		}
 	}
-	return false
+	return hasCellular && hasToken
 }
 
 // dumpsysConnectivity runs dumpsys connectivity with a timeout (root daemons
