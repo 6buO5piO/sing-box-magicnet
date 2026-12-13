@@ -123,7 +123,12 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
 	usePlatformDefaultInterfaceMonitor := nm.platformInterface != nil && nm.platformInterface.UsePlatformDefaultInterfaceMonitor()
 	enforceInterfaceMonitor := options.AutoDetectInterface
 	if !usePlatformDefaultInterfaceMonitor {
-		networkMonitor, err := tun.NewNetworkUpdateMonitor(logger)
+		// lx:begin filtered-network-monitor
+		// On Linux use the local monitor that drops non-default route
+		// churn before it wakes the default-interface check (issue #340);
+		// other platforms keep the sing-tun monitor.
+		networkMonitor, err := newNetworkUpdateMonitor(logger)
+		// lx:end filtered-network-monitor
 		if !((err != nil && !enforceInterfaceMonitor) || errors.Is(err, os.ErrInvalid)) {
 			if err != nil {
 				return nil, E.Cause(err, "create network monitor")
